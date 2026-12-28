@@ -46,6 +46,7 @@ import {
   listFaceIdSources,
   uploadFacePhoto,
 } from "@/lib/services/face-id";
+import { toFaceProfileSources } from "@/lib/face-id/profile-sources";
 import { saveEmployeePin, verifyEmployeePin } from "@/lib/services/employee-pins";
 import { listEmployees, upsertEmployee } from "@/lib/services/employees";
 import { uploadPunchPhoto } from "@/lib/services/punch-photos";
@@ -5164,6 +5165,8 @@ function ExternalPunchScreen({
   const [location, setLocation] = useState<PunchLocation | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [confirmation, setConfirmation] = useState("");
+  const [faceProfileSources, setFaceProfileSources] = useState<FaceProfileSource[]>([]);
+  const [facesState, setFacesState] = useState<"loading" | "ready" | "error">("loading");
 
   useEffect(() => {
     let mounted = true;
@@ -5175,6 +5178,16 @@ function ExternalPunchScreen({
         ));
       })
       .catch((error) => console.error("Falha ao carregar autorizacoes de ponto externo.", error));
+    void listFaceIdSources(companyId)
+      .then((registered) => {
+        if (!mounted) return;
+        setFaceProfileSources(toFaceProfileSources(registered));
+        setFacesState("ready");
+      })
+      .catch((error) => {
+        console.error("Falha ao carregar os rostos cadastrados para o ponto externo.", error);
+        if (mounted) setFacesState("error");
+      });
 
     return () => { mounted = false; };
   }, [companyId]);
@@ -5286,7 +5299,22 @@ function ExternalPunchScreen({
             />
           </Field>
           <div className="mt-4 rounded-lg bg-[#101923] p-3 text-white">
-            <FaceCamera compact onRecognized={identifyExternalEmployee} onStatus={onAction} />
+            {facesState === "ready" && faceProfileSources.length ? (
+              <FaceCamera
+                compact
+                onRecognized={(employee, photo) => void identifyExternalEmployee(employee, photo)}
+                onStatus={onAction}
+                profileSources={faceProfileSources}
+              />
+            ) : (
+              <p aria-live="polite" className="p-4 text-center text-sm leading-6 text-white/80">
+                {facesState === "loading"
+                  ? "Carregando os rostos cadastrados..."
+                  : facesState === "error"
+                    ? "Não foi possível carregar os rostos cadastrados. Confira a conexão e se seu usuário é administrador, depois abra esta tela de novo."
+                    : "Nenhum colaborador tem Face ID completo. Cadastre o rosto na ficha do colaborador."}
+              </p>
+            )}
           </div>
         </div>
 
@@ -5417,25 +5445,7 @@ function KioskScreen({
 
     async function loadFaceProfileSources() {
       try {
-        const registered = await listFaceIdSources(companyId);
-        const sources = registered.flatMap((employee) => employee.photoUrls.slice(0, 3).map((photoUrl) => ({
-          adaptiveDescriptors: employee.adaptiveDescriptors,
-          employeeId: employee.employeeId,
-          name: employee.name,
-          photoUrl,
-          punchMode: employee.punchMode || "automatic",
-          schedule: employee.schedule
-            ? {
-                breakEnd: employee.schedule.breakEnd || "13:00",
-                breakStart: employee.schedule.breakStart || "11:30",
-                end: employee.schedule.end || "17:15",
-                periods: employee.schedule.periods,
-                start: employee.schedule.start || "07:00",
-                toleranceMinutes: employee.schedule.toleranceMinutes || 10,
-              }
-            : undefined,
-        } satisfies FaceProfileSource)));
-
+        const sources = toFaceProfileSources(await listFaceIdSources(companyId));
         if (mounted) setFaceProfileSources(sources);
       } catch (error) {
         console.error("Não foi possível carregar os rostos cadastrados para a sala de ponto.", error);
