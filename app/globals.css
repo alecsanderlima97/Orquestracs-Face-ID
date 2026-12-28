@@ -3674,3 +3674,40 @@ button.dashboard-shortcut:hover {
   font-size: clamp(22px, 3.2vw, 30px);
   font-weight: 800;
 }
+
+/* Prova de rosto vivo: seta do lado para onde a pessoa deve virar */
+.face-liveness {
+  pointer-events: none;
+  position: absolute;
+  top: 50%;
+  z-index: 4;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  width: min(34%, 190px);
+  transform: translateY(-50%);
+  border-radius: 16px;
+  background: rgb(7 15 22 / 88%);
+  padding: 14px 10px;
+  color: #ffffff;
+  font-size: clamp(15px, 2.2vw, 22px);
+  font-weight: 800;
+  line-height: 1.2;
+  text-align: center;
+}
+
+.face-liveness svg {
+  width: clamp(44px, 9vw, 84px);
+  color: #2fe0aa;
+}
+
+.face-liveness.is-left { left: 12px; }
+.face-liveness.is-right { right: 12px; }
+
+.face-liveness.is-front {
+  top: auto;
+  bottom: 12px;
+  left: 50%;
+  width: min(80%, 360px);
+  transform: translateX(-50%);
+}
