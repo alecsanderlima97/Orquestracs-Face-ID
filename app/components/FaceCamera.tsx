@@ -2,6 +2,14 @@
 
 import { useEffect, useRef, useState } from "react";
 import { FACE_ID_REQUIRED_CAPTURES } from "@/lib/face-id/config";
+import {
+  estimateYaw,
+  randomDirection,
+  startLiveness,
+  stepLiveness,
+  type LivenessFailure,
+  type LivenessState,
+} from "@/lib/face-id/liveness";
 
 // Chaves antigas que guardavam descritores faciais em texto puro no navegador. Sao removidas.
 const LEGACY_FACE_STORAGE_KEYS = ["orquestracs-face-id-local-profiles", "orquestracs-face-id-remote-descriptors-v1"];
@@ -10,10 +18,17 @@ const MATCH_THRESHOLD = 0.5;
 const LEARNING_MAX_DISTANCE = 0.4;
 const LEARNING_MIN_MARGIN = 0.1;
 const AUTO_RECOGNITION_INTERVAL_MS = 500;
-// Prova de presença: o rosto precisa se mover levemente na janela de amostras antes de qualquer match.
-const PRESENCE_WINDOW_SIZE = 8;
-const PRESENCE_MIN_SAMPLES = 6;
-const PRESENCE_MIN_MOVEMENT = 0.05;
+// Durante a prova de rosto vivo a leitura acelera para nao perder o movimento.
+const LIVENESS_INTERVAL_MS = 120;
+const MANUAL_RECOGNITION_TIMEOUT_MS = 15_000;
+const LIVENESS_FAILURE_MESSAGES: Record<LivenessFailure, string> = {
+  "different-face": "O rosto mudou durante a confirmação. Fique sozinho em frente à câmera.",
+  "face-lost": "O rosto saiu da câmera. Fique no centro e tente de novo.",
+  timeout: "Não deu para confirmar o movimento. Tente de novo ou use PIN + foto.",
+  "wrong-side": "O rosto virou para o outro lado. Siga a seta.",
+};
+
+type LivenessPrompt = "left" | "right" | "front" | null;
 
 type FaceApiModule = typeof import("@vladmandic/face-api");
 
@@ -128,7 +143,8 @@ export function FaceCamera({
   const lastRecognitionDescriptorRef = useRef<Float32Array | null>(null);
   const faceAwayFramesRef = useRef(0);
   const lastAutomaticMessageRef = useRef("");
-  const presenceSamplesRef = useRef<Array<{ x: number; y: number }>>([]);
+  const livenessRef = useRef<LivenessState | null>(null);
+  const [livenessPrompt, setLivenessPrompt] = useState<LivenessPrompt>(null);
 
   useEffect(() => {
     remoteProfilesRef.current = null;
@@ -432,30 +448,39 @@ export function FaceCamera({
     }
   }
 
-  function recordPresenceSample(detection: { landmarks: { getNose: () => Array<{ x: number; y: number }> }; detection: { box: { width: number } } }) {
-    const nose = detection.landmarks.getNose()[3];
-    const width = detection.detection.box.width || 1;
-    presenceSamplesRef.current.push({ x: nose.x / width, y: nose.y / width });
-    if (presenceSamplesRef.current.length > PRESENCE_WINDOW_SIZE) presenceSamplesRef.current.shift();
+  function updateLiveness(state: LivenessState | null) {
+    livenessRef.current = state;
+    setLivenessPrompt(!state ? null : state.phase === "return" ? "front" : state.direction);
   }
 
-  function hasPresenceMovement() {
-    const samples = presenceSamplesRef.current;
-    if (samples.length < PRESENCE_MIN_SAMPLES) return false;
-    const xs = samples.map((sample) => sample.x);
-    const ys = samples.map((sample) => sample.y);
-    const span = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
-    return span >= PRESENCE_MIN_MOVEMENT;
+  function failLiveness(reason: LivenessFailure, automatic: boolean) {
+    updateLiveness(null);
+    const status = LIVENESS_FAILURE_MESSAGES[reason];
+    if (automatic) updateAutomaticMessage(status);
+    else updateMessage(status);
+    if (automatic && reason !== "face-lost") onUnrecognized?.();
   }
 
-  async function recognizeFace(automatic = false) {
+  async function recognizeManually() {
     if (processingRef.current) return;
+    updateLiveness(null);
+    lastAutomaticMessageRef.current = "";
+    updateMessage("Comparando o rosto...");
+    const deadline = Date.now() + MANUAL_RECOGNITION_TIMEOUT_MS;
+    while (await recognizeFace(false)) {
+      if (Date.now() > deadline || !streamRef.current?.active) {
+        failLiveness("timeout", false);
+        return;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, LIVENESS_INTERVAL_MS));
+    }
+  }
+
+  // Retorna true enquanto a prova de rosto vivo estiver em andamento.
+  async function recognizeFace(automatic: boolean, isCancelled: () => boolean = () => false): Promise<boolean> {
+    if (processingRef.current) return false;
     processingRef.current = true;
     setProcessing(true);
-    if (!automatic) {
-      presenceSamplesRef.current = [];
-      updateMessage("Comparando o rosto...");
-    }
 
     try {
       const faceApi = faceApiRef.current;
@@ -469,26 +494,23 @@ export function FaceCamera({
         const status = remoteProfilesMessageRef.current || "Nenhum perfil facial sincronizado. Verifique o cadastro do Face ID ou use PIN + foto.";
         if (automatic) updateAutomaticMessage(status);
         else updateMessage(status);
-        return;
-      }
-
-      if (!automatic && !hasPresenceMovement()) {
-        updateMessage("Mova levemente a cabeça para confirmar sua presença...");
-        for (let attempt = 0; attempt < PRESENCE_MIN_SAMPLES + 4 && !hasPresenceMovement(); attempt += 1) {
-          await new Promise((resolve) => window.setTimeout(resolve, 400));
-          const sample = await readDescriptor();
-          if (sample) recordPresenceSample(sample);
-        }
-        if (!hasPresenceMovement()) {
-          updateMessage("Presença não confirmada. Olhe para a câmera, mova levemente a cabeça e tente novamente.");
-          return;
-        }
+        return false;
       }
 
       const detection = await readDescriptor();
-      if (!detection) {
+      if (isCancelled()) return false;
+      const yaw = detection ? estimateYaw(detection.landmarks.positions) : null;
+      if (!faceApi || !detection || yaw === null) {
+        if (livenessRef.current) {
+          const result = stepLiveness(livenessRef.current, null, Date.now());
+          if (result.status === "waiting") {
+            updateLiveness(result.state);
+            return true;
+          }
+          if (result.status === "failed") failLiveness(result.reason, automatic);
+          return false;
+        }
         if (automatic) {
-          presenceSamplesRef.current = [];
           updateAutomaticMessage("Reconhecimento ativo. Aguardando um rosto em frente à câmera...");
           faceAwayFramesRef.current += 1;
           if (faceAwayFramesRef.current >= 2) {
@@ -498,11 +520,8 @@ export function FaceCamera({
         } else {
           updateMessage("Nenhum rosto nítido foi encontrado. Posicione-se no centro.");
         }
-        return;
+        return false;
       }
-
-      if (!faceApi) return;
-      recordPresenceSample(detection);
 
       if (automatic && lastRecognitionDescriptorRef.current) {
         const distanceFromPrevious = faceApi.euclideanDistance(
@@ -511,83 +530,116 @@ export function FaceCamera({
         );
         if (distanceFromPrevious < 0.45) {
           faceAwayFramesRef.current = 0;
-          return;
+          return false;
         }
         faceAwayFramesRef.current += 1;
-        if (faceAwayFramesRef.current < 2) return;
+        if (faceAwayFramesRef.current < 2) return false;
         lastRecognitionDescriptorRef.current = null;
         faceAwayFramesRef.current = 0;
       }
 
-      let bestMatch: { distance: number; profile: StoredFaceProfile } | null = null;
-
+      let bestMatch = { distance: Infinity, profile: profiles[0] };
+      let challengedDistance = Infinity;
       for (const profile of profiles) {
         for (const savedDescriptor of profile.descriptors) {
-          const distance = faceApi.euclideanDistance(
-            new Float32Array(savedDescriptor),
-            detection.descriptor,
-          );
-          if (!bestMatch || distance < bestMatch.distance) {
-            bestMatch = { distance, profile };
+          const distance = faceApi.euclideanDistance(new Float32Array(savedDescriptor), detection.descriptor);
+          if (distance < bestMatch.distance) bestMatch = { distance, profile };
+          if (profile.employeeId === livenessRef.current?.employeeId) {
+            challengedDistance = Math.min(challengedDistance, distance);
           }
         }
+      }
+      const match = bestMatch.distance <= MATCH_THRESHOLD ? bestMatch : null;
+
+      if (!livenessRef.current) {
+        if (!match) {
+          const status = "Rosto detectado, mas não reconhecido. Ajuste a posição ou use PIN + foto.";
+          if (automatic) {
+            onUnrecognized?.();
+            updateAutomaticMessage(status);
+          } else {
+            updateMessage(status);
+          }
+          return false;
+        }
+        const challenge = startLiveness({
+          direction: randomDirection(),
+          employeeId: match.profile.employeeId,
+          now: Date.now(),
+          yaw,
+        });
+        if (!challenge) {
+          updateAutomaticMessage("Olhe de frente para a câmera.");
+          return !automatic;
+        }
+        updateLiveness(challenge);
+        updateAutomaticMessage("Vire o rosto devagar para o lado da seta.");
+        return true;
       }
 
-      if (bestMatch && bestMatch.distance <= MATCH_THRESHOLD) {
-        const match = bestMatch as { distance: number; profile: StoredFaceProfile };
-        // Aprende so se o rosto bate com as fotos do cadastro (nao so com o que ja foi aprendido)
-        // e se nenhum outro colaborador esta perto o bastante para gerar confusao.
-        let originalDistance = Infinity;
-        let otherDistance = Infinity;
-        for (const profile of profiles) {
-          for (const savedDescriptor of profile.descriptors) {
-            const distance = faceApi.euclideanDistance(new Float32Array(savedDescriptor), detection.descriptor);
-            if (profile.employeeId === match.profile.employeeId) {
-              if (!profile.adaptive) originalDistance = Math.min(originalDistance, distance);
-            } else {
-              otherDistance = Math.min(otherDistance, distance);
-            }
+      const result = stepLiveness(
+        livenessRef.current,
+        { distance: challengedDistance, matchedEmployeeId: match?.profile.employeeId || null, yaw },
+        Date.now(),
+      );
+      if (result.status === "failed") {
+        failLiveness(result.reason, automatic);
+        return false;
+      }
+      if (result.status === "waiting") {
+        updateLiveness(result.state);
+        if (result.state.phase === "return") updateAutomaticMessage("Agora olhe de frente para a câmera.");
+        return true;
+      }
+      if (!match) return false;
+
+      // Aprende so se o rosto bate com as fotos do cadastro (nao so com o que ja foi aprendido)
+      // e se nenhum outro colaborador esta perto o bastante para gerar confusao.
+      let originalDistance = Infinity;
+      let otherDistance = Infinity;
+      for (const profile of profiles) {
+        for (const savedDescriptor of profile.descriptors) {
+          const distance = faceApi.euclideanDistance(new Float32Array(savedDescriptor), detection.descriptor);
+          if (profile.employeeId === match.profile.employeeId) {
+            if (!profile.adaptive) originalDistance = Math.min(originalDistance, distance);
+          } else {
+            otherDistance = Math.min(otherDistance, distance);
           }
         }
-        const learning: FaceLearningSample | undefined =
-          originalDistance <= LEARNING_MAX_DISTANCE && otherDistance - match.distance >= LEARNING_MIN_MARGIN
-            ? { descriptor: Array.from(detection.descriptor), distance: originalDistance }
-            : undefined;
-        if (!hasPresenceMovement()) {
-          const status = "Confirme sua presença: mova levemente a cabeça diante da câmera.";
-          if (automatic) updateAutomaticMessage(status);
-          else updateMessage(status);
-          return;
-        }
-        lastRecognitionDescriptorRef.current = detection.descriptor;
-        faceAwayFramesRef.current = 0;
-        lastAutomaticMessageRef.current = "";
-        updateMessage(
-          `${match.profile.name} reconhecido (similaridade técnica: ${Math.round((1 - match.distance) * 100)}%).`,
-        );
-        onRecognized?.(
-          {
-            employeeId: match.profile.employeeId,
-            name: match.profile.name,
-            punchMode: match.profile.punchMode || "automatic",
-            schedule: match.profile.schedule,
-          },
-          await captureFrame(),
-          learning,
-        );
-      } else {
-        const status = "Rosto detectado, mas não reconhecido. Ajuste a posição ou use PIN + foto.";
-        if (automatic) onUnrecognized?.();
-        if (automatic) updateAutomaticMessage(status);
-        else updateMessage(status);
       }
+      const learning: FaceLearningSample | undefined =
+        originalDistance <= LEARNING_MAX_DISTANCE && otherDistance - match.distance >= LEARNING_MIN_MARGIN
+          ? { descriptor: Array.from(detection.descriptor), distance: originalDistance }
+          : undefined;
+      const photo = await captureFrame();
+      if (isCancelled()) return false;
+      updateLiveness(null);
+      lastRecognitionDescriptorRef.current = detection.descriptor;
+      faceAwayFramesRef.current = 0;
+      lastAutomaticMessageRef.current = "";
+      updateMessage(
+        `${match.profile.name} reconhecido (similaridade técnica: ${Math.round((1 - match.distance) * 100)}%).`,
+      );
+      onRecognized?.(
+        {
+          employeeId: match.profile.employeeId,
+          name: match.profile.name,
+          punchMode: match.profile.punchMode || "automatic",
+          schedule: match.profile.schedule,
+        },
+        photo,
+        learning,
+      );
+      return false;
     } catch (error) {
       console.error(error);
+      updateLiveness(null);
       const status = automatic
         ? "Falha ao carregar ou comparar os perfis faciais. Verifique a conexão ou use PIN + foto."
         : "O cadastro facial está inválido. Cadastre o rosto novamente.";
       if (automatic) updateAutomaticMessage(status);
       else updateMessage(status);
+      return false;
     } finally {
       processingRef.current = false;
       setProcessing(false);
@@ -597,21 +649,21 @@ export function FaceCamera({
   useEffect(() => {
     if (!autoRecognize || cameraState !== "ready" || recognitionPaused) return;
 
-    // Cada reinicio do reconhecimento exige nova prova de presenca.
-    presenceSamplesRef.current = [];
     let cancelled = false;
     let timer: number | undefined;
 
     const loop = async () => {
       if (cancelled) return;
-      await recognizeFace(true);
-      if (!cancelled) timer = window.setTimeout(loop, AUTO_RECOGNITION_INTERVAL_MS);
+      const challenging = await recognizeFace(true, () => cancelled);
+      if (!cancelled) timer = window.setTimeout(loop, challenging ? LIVENESS_INTERVAL_MS : AUTO_RECOGNITION_INTERVAL_MS);
     };
 
     void loop();
     return () => {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
+      // Cada reinicio do reconhecimento exige nova prova de rosto vivo.
+      updateLiveness(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoRecognize, cameraState, profileSources, recognitionPaused]);
@@ -638,6 +690,16 @@ export function FaceCamera({
         {cameraState === "ready" && (
           <div className="pointer-events-none absolute left-1/2 top-1/2 aspect-[3/4] h-[80%] -translate-x-1/2 -translate-y-1/2 rounded-[50%] border-4 border-[#b7d7ce]/80" />
         )}
+        {cameraState === "ready" && livenessPrompt && (
+          <div aria-hidden="true" className={`face-liveness is-${livenessPrompt}`}>
+            {livenessPrompt !== "front" && (
+              <svg fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" viewBox="0 0 24 24">
+                <path d={livenessPrompt === "left" ? "M20 12H4m7-7-7 7 7 7" : "M4 12h16m-7-7 7 7-7 7"} />
+              </svg>
+            )}
+            <span>{livenessPrompt === "front" ? "Agora olhe de frente" : "Vire o rosto para cá"}</span>
+          </div>
+        )}
       </div>
 
       <p aria-live="polite" className="mt-3 min-h-10 text-xs leading-5 text-white/70">
@@ -655,7 +717,7 @@ export function FaceCamera({
           </div>
         ) : (
           <>
-            <button className="primary-button face-recognize-button" disabled={processing} onClick={() => void recognizeFace(false)} type="button">
+            <button className="primary-button face-recognize-button" disabled={processing} onClick={() => void recognizeManually()} type="button">
               {processing ? "Processando..." : "Reconhecer rosto"}
             </button>
             {employee && (
