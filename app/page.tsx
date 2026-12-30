@@ -48,7 +48,9 @@ import {
 } from "@/lib/services/face-id";
 import { toFaceProfileSources } from "@/lib/face-id/profile-sources";
 import { saveEmployeePin, verifyEmployeePin } from "@/lib/services/employee-pins";
-import { listEmployees, upsertEmployee } from "@/lib/services/employees";
+import { getEmployee, listEmployees, upsertEmployee } from "@/lib/services/employees";
+import { PayslipReview } from "@/app/components/PayslipReview";
+import { changedFields, comparePayslips, type PayslipSheet, type RegisteredEmployee } from "@/lib/holerite/employee-import";
 import { uploadPunchPhoto } from "@/lib/services/punch-photos";
 import {
   createPunchAdjustment,
@@ -3780,6 +3782,12 @@ function EmployeesScreen({ canEdit, company, onAction }: { canEdit: boolean; com
   const [employeePhotoUrls, setEmployeePhotoUrls] = useState<Record<string, string>>({});
   const [holeriteImportDraft, setHoleriteImportDraft] = useState<HoleriteImportDraft | null>(null);
   const [holeriteImportLoading, setHoleriteImportLoading] = useState(false);
+  const [payslipReview, setPayslipReview] = useState<{
+    comparison: ReturnType<typeof comparePayslips>;
+    fileName: string;
+    sheet: PayslipSheet;
+  } | null>(null);
+  const [payslipSaving, setPayslipSaving] = useState(false);
   const [employeeSource, setEmployeeSource] = useState<"manual" | "holerite">("manual");
   const [openEmployeeSections, setOpenEmployeeSections] = useState<Record<EmployeeSection, boolean>>({
     detail: false,
@@ -4161,11 +4169,17 @@ function EmployeesScreen({ canEdit, company, onAction }: { canEdit: boolean; com
         fileName?: string;
         missing?: string[];
         pages?: number;
+        sheet?: PayslipSheet;
         warnings?: string[];
       };
 
       if (!response.ok || !result.fields) {
         onAction(result.error || "Não foi possível extrair os dados do holerite.");
+        return;
+      }
+
+      if (result.sheet?.employees.length) {
+        await reviewPayslips(result.sheet, result.fileName || file.name);
         return;
       }
 
@@ -4183,6 +4197,98 @@ function EmployeesScreen({ canEdit, company, onAction }: { canEdit: boolean; com
     }
   }
 
+  async function comparePayslipSheet(sheet: PayslipSheet) {
+    const registered = await listEmployees(companyId);
+    return comparePayslips(sheet.employees, registered as unknown as RegisteredEmployee[]);
+  }
+
+  async function reviewPayslips(sheet: PayslipSheet, fileName: string) {
+    const companyCnpj = onlyDigits(String(company?.cnpj || ""));
+    if (companyCnpj.length === 14 && sheet.companyCnpjs.length && sheet.companyCnpjs.some((cnpj) => cnpj !== companyCnpj)) {
+      onAction("Esta folha tem o CNPJ de outra empresa. Nada foi importado.");
+      return;
+    }
+
+    setHoleriteImportDraft(null);
+    setPayslipReview({ comparison: await comparePayslipSheet(sheet), fileName, sheet });
+    onAction("Folha lida. Confira a lista antes de aplicar.");
+    window.setTimeout(
+      () => document.getElementById("payslip-review")?.scrollIntoView({ behavior: "smooth", block: "start" }),
+      50,
+    );
+  }
+
+  async function applyPayslips(registrations: string[]) {
+    if (!canEdit || !payslipReview || payslipSaving) return;
+    setPayslipSaving(true);
+    let saved = 0;
+    try {
+      // Compara de novo com o banco: a ficha pode ter mudado enquanto a lista estava aberta.
+      const { created, updated } = await comparePayslipSheet(payslipReview.sheet);
+      const now = new Date().toISOString();
+
+      for (const employee of created.filter((item) => registrations.includes(item.registration))) {
+        const documentId = `matricula-${onlyDigits(employee.registration)}`;
+        await upsertEmployee(companyId, documentId, {
+          ...employee,
+          active: true,
+          bank: "00:00",
+          cpf: "",
+          createdAt: now,
+          employeeId: documentId,
+          externalPunchAllowed: false,
+          faceIdStatus: "not_registered",
+          importedAt: now,
+          journeyMode: "collective",
+          lastPunch: "Sem batida hoje",
+          phone: "",
+          pinConfigured: false,
+          punchMode: "automatic",
+          schedule: companySchedule(),
+          shift: "Jornada da empresa",
+          source: "holerite-import",
+          status: "PIN e Face ID pendentes",
+        });
+        saved += 1;
+      }
+      for (const employee of updated.filter((item) => registrations.includes(item.registration))) {
+        await upsertEmployee(companyId, employee.id, changedFields(employee.changes));
+        saved += 1;
+      }
+
+      setPayslipReview(null);
+      onAction(`${saved} colaborador(es) atualizados pela folha.`);
+    } catch (error) {
+      console.error("Falha ao aplicar a folha.", error);
+      onAction(`A importação parou depois de salvar ${saved} colaborador(es). Confira a conexão e importe o mesmo PDF de novo: nada será duplicado.`);
+      setPayslipReview(null);
+    } finally {
+      setPayslipSaving(false);
+    }
+
+    try {
+      const refreshed = (await listEmployees(companyId))
+        .map((employee) => toLocalEmployee(employee as unknown as Record<string, unknown>, employee.id))
+        .filter((employee) => employee.active !== false);
+      window.localStorage.setItem(LOCAL_EMPLOYEES_KEY, JSON.stringify(refreshed));
+      setLocalEmployees(refreshed);
+    } catch (error) {
+      console.error("Falha ao recarregar os colaboradores.", error);
+    }
+  }
+
+  function companySchedule() {
+    const companyShift = initialShifts[0];
+    return {
+      breakEnd: companyPeriods[1]?.start || companyShift.breakEnd,
+      breakStart: companyPeriods[0]?.end || companyShift.breakStart,
+      end: companyPeriods[companyPeriods.length - 1]?.end || companyShift.end,
+      periods: companyPeriods,
+      start: companyPeriods[0]?.start || companyShift.start,
+      toleranceMinutes: Number.parseInt(companyShift.tolerance, 10) || 10,
+    };
+  }
+
   function discardHoleriteDraft() {
     setHoleriteImportDraft(null);
     setEmployeeSource("manual");
@@ -4197,7 +4303,6 @@ function EmployeesScreen({ canEdit, company, onAction }: { canEdit: boolean; com
       return;
     }
 
-    const companyShift = initialShifts[0];
     const completedEmployeePeriods = employeePeriods.filter((period) => period.start && period.end);
     const invalidEmployeePeriods = completedEmployeePeriods.some((period) =>
       !/^\d{2}:\d{2}$/.test(period.start)
@@ -4218,14 +4323,7 @@ function EmployeesScreen({ canEdit, company, onAction }: { canEdit: boolean; com
             start: completedEmployeePeriods[0]?.start || "",
             toleranceMinutes: 10,
           }
-        : {
-            breakEnd: companyPeriods[1]?.start || companyShift.breakEnd,
-            breakStart: companyPeriods[0]?.end || companyShift.breakStart,
-            end: companyPeriods[companyPeriods.length - 1]?.end || companyShift.end,
-            periods: companyPeriods,
-            start: companyPeriods[0]?.start || companyShift.start,
-            toleranceMinutes: Number.parseInt(companyShift.tolerance, 10) || 10,
-          };
+        : companySchedule();
     const employee: LocalEmployee = {
       active: selectedEmployee?.active !== false,
       admissionDate: employeeForm.admissionDate || "Nao informado",
@@ -4250,6 +4348,11 @@ function EmployeesScreen({ canEdit, company, onAction }: { canEdit: boolean; com
       status: editingEmployeeId ? "Atualizado" : "Cadastrado",
     };
     const documentId = editingEmployeeId || employeeDocumentId(employee);
+    // Um cadastro "novo" com matricula existente apagaria a situacao do PIN e do Face ID da pessoa.
+    if (!editingEmployeeId && await getEmployee(companyId, documentId)) {
+      onAction("Já existe um colaborador com esta matrícula. Abra a ficha dele e toque em editar.");
+      return;
+    }
     const updated = editingEmployeeId
       ? localEmployees.map((item) => (employeeDocumentId(item) === documentId ? employee : item))
       : [employee, ...localEmployees];
@@ -4652,6 +4755,17 @@ function EmployeesScreen({ canEdit, company, onAction }: { canEdit: boolean; com
             />
           </label>
         </ActionRow>
+        {payslipReview && (
+          <PayslipReview
+            busy={payslipSaving}
+            comparison={payslipReview.comparison}
+            fileName={payslipReview.fileName}
+            key={payslipReview.fileName}
+            onApply={(registrations) => void applyPayslips(registrations)}
+            onClose={() => setPayslipReview(null)}
+            unread={payslipReview.sheet.unread}
+          />
+        )}
         {holeriteImportDraft && (
           <div className="mt-4 rounded-md border border-[#e5cf91] bg-[#fffaf0] p-4">
             <div className="flex flex-col gap-1 md:flex-row md:items-start md:justify-between">
