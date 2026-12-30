@@ -1,6 +1,7 @@
 import { PDFParse } from "pdf-parse";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { parsePayslipSheet } from "@/lib/holerite/employee-import";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -164,6 +165,7 @@ export async function POST(request: Request) {
     }
 
     return Response.json({
+      sheet: parsePayslipSheet(result.text || ""),
       fields: parsed.fields,
       fileName: file.name,
       missing: parsed.missing,
