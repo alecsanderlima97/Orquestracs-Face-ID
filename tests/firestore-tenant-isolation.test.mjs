@@ -104,6 +104,10 @@ try {
   await assertFails(updateDoc(doc(dbA, "companies/tenant-a"), { repP: { mode: "production" } }));
   await assertFails(updateDoc(doc(dbA, "companies/tenant-a"), { inpiRegistration: "123" }));
   await assertSucceeds(updateDoc(doc(dbA, "companies/tenant-a"), { name: "Empresa A revisada" }));
+  // PIN de saida da sala de ponto: so a administracao da propria empresa cria ou troca.
+  await assertSucceeds(updateDoc(doc(dbA, "companies/tenant-a"), { kioskExitPin: { hash: "h", iterations: 200000, salt: "s" } }));
+  await assertFails(updateDoc(doc(readerA, "companies/tenant-a"), { kioskExitPin: { hash: "x", iterations: 200000, salt: "x" } }));
+  await assertFails(updateDoc(doc(dbA, "companies/tenant-b"), { kioskExitPin: { hash: "x", iterations: 200000, salt: "x" } }));
   // Positivo: fechar o coringa nao pode bloquear leituras legitimas de colecoes com regra explicita.
   await assertSucceeds(getDoc(doc(dbA, "companies/tenant-a/punches/punch-a")));
   await assertFails(getDoc(doc(readerA, "companies/tenant-a/receiptAccessLogs/log-1")));

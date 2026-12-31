@@ -25,6 +25,7 @@ import {
 } from "@/app/components/FaceCamera";
 import AdminCentral from "@/app/components/AdminCentral";
 import { VoiceGuide } from "@/app/components/VoiceGuide";
+import { KioskExitPinSettings } from "@/app/components/KioskExitPinSettings";
 import { auth } from "@/lib/firebase/client";
 import { FACE_ID_REQUIRED_CAPTURES } from "@/lib/face-id/config";
 import { getCompany, getMainCompany, saveMainCompany, saveTenantCompany, uploadCompanyLogo } from "@/lib/services/companies";
@@ -47,9 +48,17 @@ import {
   uploadFacePhoto,
 } from "@/lib/services/face-id";
 import { clearKioskLock, readKioskLock, resolveStartupAccess, saveKioskLock } from "@/lib/face-id/kiosk-lock";
+import {
+  clearKioskPinFailures,
+  kioskPinWaitSeconds,
+  matchesKioskExitPin,
+  recordKioskPinFailure,
+  type KioskExitPin,
+} from "@/lib/face-id/kiosk-pin";
 import { toFaceProfileSources } from "@/lib/face-id/profile-sources";
 import { saveEmployeePin, verifyEmployeePin } from "@/lib/services/employee-pins";
 import { getEmployee, listEmployees, upsertEmployee } from "@/lib/services/employees";
+import { getKioskExitPin } from "@/lib/services/kiosk-exit-pin";
 import { PayslipReview } from "@/app/components/PayslipReview";
 import { changedFields, comparePayslips, type PayslipSheet, type RegisteredEmployee } from "@/lib/holerite/employee-import";
 import { uploadPunchPhoto } from "@/lib/services/punch-photos";
@@ -1221,6 +1230,34 @@ export default function Home() {
     if (active === "Sala de ponto") setActive("Painel");
   }
 
+  // Sai da conta sem soltar a trava: quem entrar de novo com a mesma conta volta para a sala de ponto.
+  async function handleKioskLogout() {
+    await signOut(auth);
+    setActive("Painel");
+  }
+
+  async function handleKioskPinExit(pinValue: string) {
+    const wait = kioskPinWaitSeconds(window.localStorage, activeCompanyId);
+    if (wait) return `Muitas tentativas. Aguarde ${wait} segundos e tente novamente.`;
+    try {
+      const saved = await getKioskExitPin(activeCompanyId);
+      if (!saved) return "O PIN foi removido desta empresa. Feche esta janela e abra de novo para confirmar com a conta.";
+      if (!(await matchesKioskExitPin(pinValue, saved))) {
+        recordKioskPinFailure(window.localStorage, activeCompanyId);
+        return "PIN incorreto.";
+      }
+    } catch (error) {
+      console.error(error);
+      return "Não foi possível conferir o PIN. Verifique a internet e tente novamente.";
+    }
+
+    clearKioskPinFailures(window.localStorage, activeCompanyId);
+    clearKioskLock(window.localStorage);
+    setActive("Painel");
+    setNotice("Sala de ponto encerrada com o PIN do responsável.");
+    return "";
+  }
+
   async function handleKioskExit(method: "google" | "password", password = "") {
     if (!user) return "Sessão do responsável não encontrada.";
 
@@ -2139,7 +2176,7 @@ export default function Home() {
         </aside>
 
         <section className={kioskMode ? "kiosk-content-section" : centralAdminMode ? "app-main-content min-w-0" : "app-main-content grid min-w-0 gap-4 sm:gap-5"}>
-          <header className={kioskMode || centralAdminMode || active === "Painel" ? "hidden" : "app-header rounded-lg border border-[#d9e0e7] bg-white px-4 py-3 shadow-sm sm:px-5"}>
+          <header className={kioskMode || centralAdminMode || active === "Painel" ? "hidden" : "app-header min-w-0 rounded-lg border border-[#d9e0e7] bg-white px-4 py-3 shadow-sm sm:px-5"}>
             <div className="flex items-center justify-between gap-4">
               <div className="min-w-0">
                 <h1 className="truncate text-lg font-semibold text-[#101923] sm:text-xl">
@@ -2195,6 +2232,8 @@ export default function Home() {
               onAction={demoAction}
               onExit={handleKioskExit}
               onLogout={handleLogout}
+              onLogoutKeepingLock={handleKioskLogout}
+              onPinExit={handleKioskPinExit}
               onRegister={registerPunch}
               pin={pin}
               setPin={setPin}
@@ -2220,12 +2259,15 @@ export default function Home() {
           {active === "Relatorios" && <ReportsScreen company={companyProfile} onAction={demoAction} />}
           {active === "LGPD e auditoria" && <AuditScreen company={companyProfile} onAction={demoAction} />}
           {active === "Configuracoes" && (
-            <AuthenticationSettingsScreen
-              canEdit={canManage}
-              company={companyProfile}
-              key={`${activeCompanyId}-${String(companyProfile?.updatedAt || "")}`}
-              onSave={saveAuthenticationPreferences}
-            />
+            <div className="grid min-w-0 gap-4">
+              <KioskExitPinSettings canEdit={canManage} companyId={activeCompanyId} key={activeCompanyId} />
+              <AuthenticationSettingsScreen
+                canEdit={canManage}
+                company={companyProfile}
+                key={`${activeCompanyId}-${String(companyProfile?.updatedAt || "")}`}
+                onSave={saveAuthenticationPreferences}
+              />
+            </div>
           )}
           {active === "Admin" && (
             <AdminScreen company={companyProfile} config={saasConfig} invites={tenantInvites} onAction={demoAction} />
@@ -5502,6 +5544,8 @@ function KioskScreen({
   onAction,
   onExit,
   onLogout,
+  onLogoutKeepingLock,
+  onPinExit,
   onRegister,
   pin,
   setPin,
@@ -5515,6 +5559,8 @@ function KioskScreen({
   onAction: (action: string) => void;
   onExit: (method: "google" | "password", password?: string) => Promise<string>;
   onLogout: () => Promise<void>;
+  onLogoutKeepingLock: () => Promise<void>;
+  onPinExit: (pin: string) => Promise<string>;
   onRegister: (kind: string, employee?: RecognizedFace, exception?: PunchException, photoBlob?: Blob, context?: PunchContext) => Promise<boolean>;
   pin: string;
   setPin: (value: string) => void;
@@ -5537,6 +5583,10 @@ function KioskScreen({
   const [exitPassword, setExitPassword] = useState("");
   const [exitError, setExitError] = useState("");
   const [exitLoading, setExitLoading] = useState(false);
+  const [exitPin, setExitPin] = useState<Partial<KioskExitPin> | null>(null);
+  const [exitPinStatus, setExitPinStatus] = useState<"loading" | "ready" | "error">("loading");
+  const confirmWithPin = exitPinStatus === "ready" && Boolean(exitPin);
+  const confirmWithAccount = exitPinStatus === "ready" && !exitPin;
   const [confirmation, setConfirmation] = useState<{
     employeeName: string;
     time: string;
@@ -5555,13 +5605,30 @@ function KioskScreen({
   const learningRef = useRef<FaceLearningSample | undefined>(undefined);
   const faceCaptureRef = useRef<(() => Promise<Blob | undefined>) | null>(null);
 
-  async function confirmKioskExit(method: "google" | "password") {
+  // Consulta o servidor a cada abertura: sem resposta, nao oferece uma saida mais fraca que o PIN.
+  async function openKioskExit() {
+    setExitError("");
+    setExitPassword("");
+    setExitPinStatus("loading");
+    setDrawerOpen(false);
+    setExitDialogOpen(true);
+    try {
+      setExitPin(await getKioskExitPin(companyId));
+      setExitPinStatus("ready");
+    } catch (error) {
+      console.error("Não foi possível consultar o PIN da sala de ponto.", error);
+      setExitPinStatus("error");
+    }
+  }
+
+  async function confirmKioskExit(method: "google" | "password" | "pin") {
     setExitLoading(true);
     setExitError("");
-    const errorMessage = await onExit(method, exitPassword);
+    const errorMessage = method === "pin" ? await onPinExit(exitPassword) : await onExit(method, exitPassword);
     setExitLoading(false);
     if (errorMessage) {
       setExitError(errorMessage);
+      if (method === "pin") setExitPassword("");
       return;
     }
 
@@ -6030,12 +6097,7 @@ function KioskScreen({
           </div>
             <button
               className="kiosk-exit-button kiosk-drawer-exit"
-              onClick={() => {
-                setExitError("");
-                setExitPassword("");
-                setDrawerOpen(false);
-                setExitDialogOpen(true);
-              }}
+              onClick={() => void openKioskExit()}
               type="button"
             >
               Sair da sala de ponto
@@ -6048,9 +6110,49 @@ function KioskScreen({
           <section aria-labelledby="kiosk-exit-title" aria-modal="true" className="kiosk-exit-dialog" role="dialog">
             <p className="kiosk-card-label">Acesso do responsável</p>
             <h2 id="kiosk-exit-title">Sair da sala de ponto</h2>
-            <p>Confirme a conta administrativa para voltar ao painel. Os funcionários não conseguem encerrar o modo quiosque sem essa confirmação.</p>
+            {exitPinStatus === "loading" && <p role="status">Consultando como confirmar a saída...</p>}
+            {exitPinStatus === "error" && (
+              <>
+                <p className="kiosk-exit-warning" role="alert">Não foi possível conferir a saída. Verifique a internet e tente novamente.</p>
+                <button className="secondary-button kiosk-google-exit" onClick={() => void openKioskExit()} type="button">Tentar novamente</button>
+              </>
+            )}
+            {confirmWithPin && (
+              <>
+                <p>Digite o PIN do responsável para voltar ao painel.</p>
+                <form
+                  className="kiosk-exit-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void confirmKioskExit("pin");
+                  }}
+                >
+                  <label htmlFor="kiosk-exit-pin">PIN da Sala de ponto</label>
+                  <input
+                    autoComplete="off"
+                    autoFocus
+                    id="kiosk-exit-pin"
+                    inputMode="numeric"
+                    maxLength={6}
+                    onChange={(event) => setExitPassword(event.target.value.replace(/\D/g, ""))}
+                    placeholder="6 números"
+                    readOnly={exitLoading}
+                    type="password"
+                    value={exitPassword}
+                  />
+                  <button className="primary-button" disabled={exitLoading || exitPassword.length !== 6} type="submit">
+                    {exitLoading ? "Conferindo..." : "Sair com o PIN"}
+                  </button>
+                </form>
+                <p>Esqueceu o PIN? O administrador cria outro em Configurações, entrando no sistema por outro aparelho.</p>
+              </>
+            )}
 
-            {canExitWithPassword && (
+            {confirmWithAccount && (
+              <p>Confirme a conta administrativa para voltar ao painel. Os funcionários não conseguem encerrar o modo quiosque sem essa confirmação.</p>
+            )}
+
+            {confirmWithAccount && canExitWithPassword && (
               <form
                 className="kiosk-exit-form"
                 onSubmit={(event) => {
@@ -6075,7 +6177,7 @@ function KioskScreen({
               </form>
             )}
 
-            {canExitWithGoogle && (
+            {confirmWithAccount && canExitWithGoogle && (
               <button
                 className="secondary-button kiosk-google-exit"
                 disabled={exitLoading}
@@ -6086,13 +6188,13 @@ function KioskScreen({
               </button>
             )}
 
-            {!canExitWithPassword && !canExitWithGoogle && (
+            {confirmWithAccount && !canExitWithPassword && !canExitWithGoogle && (
               <p className="kiosk-exit-warning">Esta conta não possui um método de confirmação compatível. Entre novamente com Google ou e-mail e senha.</p>
             )}
 
             {exitError && <p aria-live="assertive" className="kiosk-exit-error">{exitError}</p>}
-            {(exitError || exitLoading || (!canExitWithPassword && !canExitWithGoogle)) && (
-              <button className="kiosk-exit-cancel" onClick={() => void onLogout()} type="button">
+            {(exitPinStatus === "error" || (confirmWithAccount && (exitError || exitLoading || (!canExitWithPassword && !canExitWithGoogle)))) && (
+              <button className="kiosk-exit-cancel" onClick={() => void (confirmWithAccount ? onLogout() : onLogoutKeepingLock())} type="button">
                 Sair da conta e entrar de novo
               </button>
             )}
