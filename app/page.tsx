@@ -46,6 +46,7 @@ import {
   listFaceIdSources,
   uploadFacePhoto,
 } from "@/lib/services/face-id";
+import { clearKioskLock, readKioskLock, resolveStartupAccess, saveKioskLock } from "@/lib/face-id/kiosk-lock";
 import { toFaceProfileSources } from "@/lib/face-id/profile-sources";
 import { saveEmployeePin, verifyEmployeePin } from "@/lib/services/employee-pins";
 import { getEmployee, listEmployees, upsertEmployee } from "@/lib/services/employees";
@@ -1016,8 +1017,13 @@ export default function Home() {
       ]);
       setTenantAccesses(access);
       const rememberedTenantId = window.localStorage.getItem(`orquestracs-active-tenant:${currentUser.uid}`);
-      const selectedAccess = access.find((item) => item.tenantId === rememberedTenantId) || access[0] || null;
+      const { access: selectedAccess, resumeKiosk } = resolveStartupAccess(
+        access,
+        rememberedTenantId,
+        readKioskLock(window.localStorage, currentUser.uid),
+      );
       setAppAccess(selectedAccess);
+      if (resumeKiosk) setActive("Sala de ponto");
       if (selectedAccess) {
         window.localStorage.setItem(`orquestracs-active-tenant:${currentUser.uid}`, selectedAccess.tenantId);
         void refreshCompanyProfile(selectedAccess.tenantId);
@@ -1211,6 +1217,8 @@ export default function Home() {
 
   async function handleLogout() {
     await signOut(auth);
+    clearKioskLock(window.localStorage);
+    if (active === "Sala de ponto") setActive("Painel");
   }
 
   async function handleKioskExit(method: "google" | "password", password = "") {
@@ -1227,6 +1235,7 @@ export default function Home() {
         await reauthenticateWithCredential(user, credential);
       }
 
+      clearKioskLock(window.localStorage);
       setActive("Painel");
       setNotice("Sala de ponto encerrada pelo responsável autenticado.");
       return "";
@@ -1324,6 +1333,9 @@ export default function Home() {
   }, [active]);
 
   function go(section: Section) {
+    if (section === "Sala de ponto" && user && appAccess && appAccess.role !== "reader") {
+      saveKioskLock(window.localStorage, { tenantId: appAccess.tenantId, uid: user.uid });
+    }
     setActive(section);
     setMobileMenuOpen(false);
     setNotice(`Tela "${section}" aberta.`);
@@ -2182,6 +2194,7 @@ export default function Home() {
               locationLabel={kioskLocation}
               onAction={demoAction}
               onExit={handleKioskExit}
+              onLogout={handleLogout}
               onRegister={registerPunch}
               pin={pin}
               setPin={setPin}
@@ -5488,6 +5501,7 @@ function KioskScreen({
   dateLabel,
   onAction,
   onExit,
+  onLogout,
   onRegister,
   pin,
   setPin,
@@ -5500,6 +5514,7 @@ function KioskScreen({
   locationLabel: string;
   onAction: (action: string) => void;
   onExit: (method: "google" | "password", password?: string) => Promise<string>;
+  onLogout: () => Promise<void>;
   onRegister: (kind: string, employee?: RecognizedFace, exception?: PunchException, photoBlob?: Blob, context?: PunchContext) => Promise<boolean>;
   pin: string;
   setPin: (value: string) => void;
@@ -6076,6 +6091,11 @@ function KioskScreen({
             )}
 
             {exitError && <p aria-live="assertive" className="kiosk-exit-error">{exitError}</p>}
+            {(exitError || exitLoading || (!canExitWithPassword && !canExitWithGoogle)) && (
+              <button className="kiosk-exit-cancel" onClick={() => void onLogout()} type="button">
+                Sair da conta e entrar de novo
+              </button>
+            )}
             <button
               className="kiosk-exit-cancel"
               disabled={exitLoading}
